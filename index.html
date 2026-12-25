@@ -1,0 +1,155 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="MIXRAIN">
+<meta name="theme-color" content="#2a1b12"><title>MIXRAIN</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600&family=DM+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--gold:#d8bd83;--brass:#8f7444;--cream:#f2e8d5;--wood:#2a1b12;--olive:#2f3322;--ember:#b8622f}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:var(--cream);font:16px 'DM Sans',system-ui,sans-serif;padding:calc(env(safe-area-inset-top) + 14px) 14px 40px;
+background:radial-gradient(ellipse 40% 9% at 92% 6%,#d8bd8326,transparent),radial-gradient(ellipse 12% 30% at 4% 40%,#77804a30,transparent),repeating-linear-gradient(93deg,#0000 0 7px,#00000018 7px 9px),var(--wood)}
+main{max-width:520px;margin:auto}h1,h2{font-family:'Cormorant Garamond',Georgia,serif;color:var(--gold);margin:0 0 8px}h1{font-size:34px}h2{font-size:23px}
+section{border-top:1px solid var(--brass);padding:14px 0}
+button,input,select,.file{font:inherit;color:var(--cream);background:linear-gradient(#454a31,var(--olive));border:1px solid var(--brass);border-radius:6px;padding:10px 12px;min-height:44px;box-shadow:0 3px 0 #0007}
+button:active{transform:translateY(3px);box-shadow:none}button:disabled{opacity:.4}.on{background:var(--brass)}
+input[type=range]{width:100%;background:none;border:0;box-shadow:none;padding:0;accent-color:var(--gold)}
+input[type=text],input[type=number],select{width:100%;background:#1b110b}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;align-items:center}.row>label{flex:1;min-width:90px;font-size:13px}
+#rec{width:92px;height:92px;border-radius:50%;background:radial-gradient(circle at 40% 30%,#d9824b,#7e2d16);border:5px double var(--gold);font-weight:600}
+#rec.live{box-shadow:0 0 26px var(--ember)}
+#time{font:32px ui-monospace,monospace;color:var(--gold)}meter{width:100%;height:16px}
+canvas{width:100%;height:48px;background:#0004}small{color:#cdbd9c;display:block}
+</style></head><body><main>
+<h1>MIXRAIN</h1>
+<div class="row"><label>Song<input type="text" id="name" value="Untitled"></label><label>BPM<input type="number" id="bpm" min="40" max="240"></label><label>Key<input type="text" id="key"></label></div>
+<small id="status">Wear headphones so the beat stays out of your vocal.</small>
+<section><h2>Beat</h2><label class="file">Import beat<input type="file" id="file" accept="audio/*,.wav,.mp3,.m4a" hidden></label>
+<small id="beatName">No beat yet</small><canvas id="wave" width="600" height="60"></canvas>
+<div class="row"><label>Beat volume<input type="range" id="beatVol" max="1.2" step=".01" value=".8"></label><label>Start at (seconds)<input type="number" id="from" value="0" min="0"></label></div></section>
+<section><h2>Record</h2><div class="row"><button id="rec">Record</button><button id="play">Play</button><button id="stop">Stop</button><span id="time">0:00.0</span></div>
+<button id="mic">Connect microphone</button>
+<div class="row"><select id="input" aria-label="Microphone input"></select></div>
+<meter id="meter" max="1" high=".8" optimum="0"></meter><small id="peak">Input level</small>
+<div class="row"><label>Count-in<select id="count"><option value="0">Off</option><option value="1">1 bar</option><option value="2">2 bars</option><option value="4">4 bars</option></select></label><button id="mon">Monitoring off</button></div>
+<label>Sync correction: <span id="latV"></span> ms<input type="range" id="lat" max="400" value="60"></label>
+<small>If your vocal sounds late, raise this. If early, lower it. Your recording is never altered.</small></section>
+<section><h2>Takes</h2><div class="row"><label>Vocal volume<input type="range" id="vox" max="2" step=".01" value="1"></label></div><div id="takes"></div></section>
+</main><script>
+const $=id=>document.getElementById(id), say=t=>$('status').textContent=t;
+const FIELDS=['name','bpm','key','beatVol','from','count','lat','vox'];
+let db,ctx,stream,srcNode,node,beat,beatGain,voxGain,monGain,takes=[],sel=null,playing=[],t0=0,off=0,running=false,rec=null,loading;
+
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=m=>db.transaction('kv',m).objectStore('kv');
+const put=(k,v)=>req(store('readwrite').put(v,k)).catch(e=>say('Save failed, export your takes now: '+e.message));
+const get=k=>req(store('readonly').get(k));
+function save(){const s={takes:takes.map(({data,...m})=>m),sel};FIELDS.forEach(f=>s[f]=$(f).value);put('session',s);levels()}
+function levels(){$('latV').textContent=$('lat').value;if(ctx){beatGain.gain.value=+$('beatVol').value;voxGain.gain.value=+$('vox').value}}
+
+async function audio(){
+ if(!ctx){
+  if(navigator.audioSession)navigator.audioSession.type='play-and-record';
+  ctx=new AudioContext({latencyHint:'interactive'});
+  const code=`registerProcessor('cap',class extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c){const d=c.slice();this.port.postMessage({d,f:currentFrame},[d.buffer])}return true}})`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
+  beatGain=ctx.createGain();voxGain=ctx.createGain();monGain=ctx.createGain();monGain.gain.value=0;
+  [beatGain,voxGain,monGain].forEach(g=>g.connect(ctx.destination));levels();
+  ctx.onstatechange=()=>{if(ctx.state!=='running'&&running)stop()};
+ }
+ if(ctx.state!=='running')await ctx.resume();
+}
+async function connect(){
+ try{await loading;await audio();
+  stream?.getTracks().forEach(t=>t.stop());srcNode?.disconnect();node?.disconnect();
+  const id=$('input').value;
+  stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id?{exact:id}:undefined,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  srcNode=ctx.createMediaStreamSource(stream);
+  node=new AudioWorkletNode(ctx,'cap',{channelCount:1,channelCountMode:'explicit'});
+  srcNode.connect(node);node.connect(ctx.destination);srcNode.connect(monGain);
+  node.port.onmessage=({data:{d,f}})=>{let p=0;for(const v of d)p=Math.max(p,Math.abs(v));$('meter').value=p;
+   if(p>=.99)$('peak').textContent='Clipped! Move back from the mic.';
+   if(rec){rec.first??=f;rec.chunks.push(d)}};
+  const track=stream.getAudioTracks()[0];track.onended=()=>{stop();stream=null;say('Microphone disconnected.')};
+  const list=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='audioinput');
+  $('input').replaceChildren(...list.map(d=>new Option(d.label||'Microphone',d.deviceId)));
+  $('input').value=track.getSettings().deviceId||'';
+  say('Mic ready: '+track.label+' at '+ctx.sampleRate+' Hz');return true;
+ }catch(e){say('Microphone unavailable ('+e.name+'). Open this in Safari over https and allow the mic.');return false}
+}
+const eff=t=>t.start-$('lat').value/1000;
+function source(buf,out,at,pos){ // at = buffer's place on the session timeline
+ if(pos-at>=buf.duration)return;const s=ctx.createBufferSource();s.buffer=buf;s.connect(out);
+ s.start(t0+Math.max(0,at-pos),Math.max(0,pos-at));playing.push(s);return s}
+const toBuf=t=>{const b=ctx.createBuffer(1,t.data.length,t.sr);b.copyToChannel(t.data,0);return b};
+async function start(recording){
+ if(running)return;await loading;await audio();
+ if(recording&&!stream&&!await connect())return;
+ off=Math.max(0,+$('from').value||0);
+ const beatSec=60/(+$('bpm').value||90), clicks=recording?4*$('count').value:0;
+ t0=ctx.currentTime+.2+clicks*beatSec;
+ for(let i=0;i<clicks;i++){const o=ctx.createOscillator(),at=t0-(clicks-i)*beatSec;o.frequency.value=i%4?900:1400;const g=ctx.createGain();g.gain.value=.2;o.connect(g).connect(ctx.destination);o.start(at);o.stop(at+.05);playing.push(o)}
+ let main;if(beat)main=source(beat,beatGain,0,off);
+ const t=takes.find(x=>x.id===sel);
+ if(!recording&&t)source(toBuf(t),voxGain,eff(t),off);
+ if(!recording){const end=Math.max(beat?.duration||0,t?eff(t)+t.data.length/t.sr:0);setTimeout(((n)=>()=>{if(n===t0)stop()})(t0),(end-off+.3)*1000)}
+ if(recording){rec={chunks:[],first:null};$('rec').className='live';$('rec').textContent='Recording';navigator.wakeLock?.request('screen').catch(()=>{})}
+ running=true;
+}
+function stop(){
+ playing.forEach(s=>{try{s.stop()}catch{}});playing=[];running=false;
+ const r=rec;rec=null;$('rec').className='';$('rec').textContent='Record';
+ if(!r||!r.chunks.length)return;
+ const data=new Float32Array(r.chunks.reduce((n,c)=>n+c.length,0));let p=0;for(const c of r.chunks){data.set(c,p);p+=c.length}
+ const n=takes.reduce((m,t)=>Math.max(m,t.n),0)+1;
+ const t={id:Date.now(),n,name:'Take '+String(n).padStart(2,'0'),sr:ctx.sampleRate,start:r.first/ctx.sampleRate-t0+off,data};
+ takes.push(t);sel=t.id;put('take:'+t.id,data);save();render();
+}
+function wav(t){ // mono 24-bit, padded or trimmed so it begins at session 0:00
+ const lead=Math.round(eff(t)*t.sr),len=Math.max(0,lead+t.data.length),v=new DataView(new ArrayBuffer(44+len*3));
+ const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+ str(0,'RIFF');v.setUint32(4,36+len*3,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+ v.setUint32(24,t.sr,true);v.setUint32(28,t.sr*3,true);v.setUint16(32,3,true);v.setUint16(34,24,true);str(36,'data');v.setUint32(40,len*3,true);
+ for(let i=Math.max(0,lead);i<len;i++){const x=Math.round(Math.max(-1,Math.min(1,t.data[i-lead]))*8388607),o=44+i*3;v.setUint8(o,x&255);v.setUint8(o+1,x>>8&255);v.setUint8(o+2,x>>16&255)}
+ return new Blob([v],{type:'audio/wav'});
+}
+async function exportTake(t){
+ const clean=s=>s.replace(/[^\w-]+/g,'')||'Song';
+ const f=new File([wav(t)],`MIXRAIN_${clean($('name').value)}_LeadVocal_${clean(t.name)}_DRY.wav`,{type:'audio/wav'});
+ if(navigator.canShare?.({files:[f]}))return navigator.share({files:[f]}).catch(()=>{});
+ const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();
+}
+function draw(c,d){const g=c.getContext('2d'),w=c.width,h=c.height,s=Math.floor(d.length/w);g.clearRect(0,0,w,h);g.fillStyle='#d8bd83';
+ for(let x=0;x<w;x++){let p=0;for(let i=x*s;i<(x+1)*s;i+=16)p=Math.max(p,Math.abs(d[i]));g.fillRect(x,h/2-p*h/2,1,p*h+1)}}
+function render(){
+ $('takes').replaceChildren(...takes.map(t=>{const el=document.createElement('div'),c=document.createElement('canvas');c.width=600;c.height=60;draw(c,t.data);
+  const row=document.createElement('div');row.className='row';
+  const b=(label,fn,cls='')=>{const e=document.createElement('button');e.textContent=label;e.className=cls;e.onclick=fn;row.append(e)};
+  b(t.name,()=>{stop();sel=t.id;save();render()},t.id===sel?'on':'');
+  b('Play',()=>{stop();sel=t.id;save();render();start(false)});
+  b('Rename',()=>{const n=prompt('Take name',t.name);if(n){t.name=n;save();render()}});
+  b('Export WAV',()=>exportTake(t));
+  b('Delete',()=>{if(confirm('Delete '+t.name+' permanently?')){stop();takes=takes.filter(x=>x!==t);req(store('readwrite').delete('take:'+t.id));save();render()}});
+  el.append(row,c);return el}));
+ if(!takes.length)$('takes').textContent='No takes yet. Press Record to make your first.';
+}
+async function loadBeat(blob,name){await audio();beat=await ctx.decodeAudioData(await blob.arrayBuffer());$('beatName').textContent=name;draw($('wave'),beat.getChannelData(0))}
+
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;stop();try{await loadBeat(f,f.name);await put('beat',{blob:f,name:f.name});say('Beat imported.')}catch{say('This file could not be decoded. Try WAV or MP3.')}};
+$('rec').onclick=()=>running?stop():start(true);$('play').onclick=()=>start(false);$('stop').onclick=stop;
+$('mic').onclick=connect;$('input').onchange=connect;
+$('mon').onclick=async()=>{await audio();const on=!monGain.gain.value;if(on&&!confirm('Are headphones connected? Speakers will cause feedback.'))return;
+ monGain.gain.value=on?1:0;$('mon').textContent=on?'Monitoring on':'Monitoring off';if(on)say('Bluetooth headphones add delay. Wired is best.')};
+FIELDS.forEach(f=>$(f).oninput=save);
+setInterval(()=>{const s=running?Math.max(0,off+ctx.currentTime-t0):+$('from').value||0;$('time').textContent=Math.floor(s/60)+':'+(s%60).toFixed(1).padStart(4,'0')},100);
+onbeforeunload=e=>{if(rec)e.preventDefault()};
+(async()=>{
+ const o=indexedDB.open('mixrain',1);o.onupgradeneeded=()=>o.result.createObjectStore('kv');db=await req(o);
+ navigator.storage?.persist?.();
+ const s=await get('session');
+ if(s){FIELDS.forEach(f=>$(f).value=s[f]);sel=s.sel;for(const m of s.takes){const data=await get('take:'+m.id);if(data)takes.push({...m,data})}}
+ levels();render();
+ const b=await get('beat');
+ if(b){$('beatName').textContent=b.name;addEventListener('click',()=>{loading=loadBeat(b.blob,b.name).catch(()=>say('Import the beat again.'))},{once:true,capture:true})}
+ navigator.serviceWorker?.register('sw.js').catch(()=>{});
+})().catch(e=>say('Storage unavailable: '+e.message));
+</script></body></html>
